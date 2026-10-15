@@ -124,6 +124,9 @@ if(ROS_EDITION STREQUAL "ROS1")
   add_executable(fastlio_localization_ros1 src/ros1_main.cpp)
   target_link_libraries(fastlio_localization_ros1 ${PROJECT_NAME} ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 
+  add_executable(voxelmaps_saver src/voxelmaps_saver_ros1.cpp)
+  target_link_libraries(voxelmaps_saver cpu_bbs3d ${PCL_LIBRARIES} ${catkin_LIBRARIES})
+
   add_executable(fastlio_localization_test_bag_lcalization test/read_rosbag_test_lcalization.cpp)
   target_link_libraries(fastlio_localization_test_bag_lcalization ${PROJECT_NAME} ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${OpenCV_LIBRARIES})
 
@@ -188,7 +191,7 @@ else(ROS_EDITION STREQUAL "ROS2")
   endif()
   ament_target_dependencies(fastlio_localization_ros2 rclcpp sensor_msgs nav_msgs tf2_ros livox_ros_driver2)
 
-  add_executable(voxelmaps_saver src/voxelmaps_saver.cpp)
+  add_executable(voxelmaps_saver src/voxelmaps_saver_ros2.cpp)
   target_link_libraries(voxelmaps_saver cpu_bbs3d ${PCL_LIBRARIES})
   ament_target_dependencies(voxelmaps_saver rclcpp)
 
