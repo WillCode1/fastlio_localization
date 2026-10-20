@@ -3,11 +3,11 @@
 #include <vector>
 #include <Eigen/Core>
 #ifdef USE_CUDA
-#include <gpu_bbs3d/bbs3d.cuh>
+#include "global_localization/bbs3d/gpu_bbs3d/bbs3d.cuh"
 #else
-#include <cpu_bbs3d/bbs3d.hpp>
+#include "global_localization/bbs3d/cpu_bbs3d/bbs3d.hpp"
 #endif
-#include <pointcloud_iof/pcl_eigen_converter.hpp>
+#include "bbs3d/pointcloud_iof/pcl_eigen_converter.hpp"
 // #include <pointcloud_iof/pcd_loader.hpp>
 
 struct BBS3DOptions
@@ -151,6 +151,18 @@ public:
 
         lidar_pose_mat = bbs3d_ptr->get_global_pose().cast<double>();
         return true;
+    }
+
+    void reset_rpy(const Eigen::Vector3d &rpy_fix)
+    {
+        auto tmp_min_rpy = min_rpy + rpy_fix;
+        auto tmp_max_rpy = max_rpy + rpy_fix;
+
+#ifdef USE_CUDA
+        bbs3d_ptr->set_angular_search_range(tmp_min_rpy.cast<float>(), tmp_max_rpy.cast<float>());
+#else
+        bbs3d_ptr->set_angular_search_range(tmp_min_rpy, tmp_max_rpy);
+#endif
     }
 
 private:

@@ -118,6 +118,8 @@ void ImuProcessor::UndistortPcl(const MeasureCollection &meas, esekfom::esekf<st
       dt = tail->timestamp - head->timestamp;
     }
 
+    LOG_ERROR_COND(dt > 0.05, "warning: imu dt error, = %f", dt);
+
     in.acc = acc_avr;
     in.gyro = angvel_avr;
     kf_state.predict(dt, Q, in);
@@ -303,4 +305,19 @@ void ImuProcessor::get_imu_init_rot(const V3D &preset_gravity, const V3D &meas_g
   V3D rpy = EigenMath::RotationMatrix2RPY(rot_mat_init);
   rpy.z() = 0;
   rot_init = EigenMath::RPY2Quaternion(rpy);
+}
+
+void ImuProcessor::lidar_gravity_align(const MeasureCollection &meas, const V3D &preset_gravity, QD &rot_init)
+{
+  V3D meas_gravity = V3D::Zero();
+
+  for (const auto &imu : meas.imu)
+  {
+    const auto &cur_acc = imu->linear_acceleration;
+    meas_gravity -= cur_acc;
+  }
+
+  meas_gravity /= meas.imu.size();
+
+  get_imu_init_rot(preset_gravity, meas_gravity, rot_init);
 }

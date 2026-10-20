@@ -73,6 +73,11 @@ inline void load_parameters(System &slam, int &lidar_type)
         ros::param::param("bbs3d/max_scan_range", bbs3d_option.max_scan_range, 100.0);
         ros::param::param("bbs3d/timeout_msec", bbs3d_option.timeout_msec, 0);
         ros::param::param("bbs3d/use_gicp", bbs3d_option.use_gicp, false);
+        if (!fs::exists(bbs3d_option.tar_path + "/voxelmaps_coords"))
+        {
+            std::string cmd = "rosrun fastlio_localization voxelmaps_saver _map_path:=" + slam.map_path + " _min_level_res:=" + std::to_string(bbs3d_option.min_level_res) + " _max_level:=" + std::to_string(bbs3d_option.max_level);
+            int ret = std::system(cmd.c_str());
+        }
         slam.relocalization->bbs3d.load_config(bbs3d_option);
 
         BnbOptions match_option;

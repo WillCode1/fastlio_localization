@@ -431,6 +431,15 @@ void sensor_data_process()
 
             PointCloudType::Ptr cur_scan(new PointCloudType);
             *cur_scan = *slam.frontend->measures->lidar;
+            V3D preset_gravity = V3D(0, 0, -1);
+            QD rot_init;
+            slam.frontend->imu->lidar_gravity_align(*slam.frontend->measures, preset_gravity, rot_init);
+            rot_init.normalize();
+            auto rpy = EigenMath::Quaternion2RPY(rot_init);
+            slam.relocalization->bbs3d.reset_rpy(rpy);
+            lidar_turnover_roll = rpy.x();
+            lidar_turnover_pitch = rpy.y();
+            LOG_WARN("lidar roll = %lf, pitch = %lf.", RAD2DEG(rpy.x()), RAD2DEG(rpy.y()));
             slam.relocalization_thread = std::thread(&System::run_relocalization, &slam, cur_scan, slam.frontend->measures->lidar_beg_time);
         }
         // publish_module_status(slam.frontend->measures->lidar_end_time, robot_msgs::Level::WARN);
@@ -670,8 +679,8 @@ void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::Sh
     init_pose.x = pose.position.x;
     init_pose.y = pose.position.y;
     init_pose.z = pose.position.z;
-    init_pose.roll = DEG2RAD(lidar_turnover_roll);
-    init_pose.pitch = DEG2RAD(lidar_turnover_pitch);
+    init_pose.roll = lidar_turnover_roll;
+    init_pose.pitch = lidar_turnover_pitch;
     init_pose.yaw = rpy.z();
     slam.relocalization->set_init_pose(init_pose);
 }
@@ -728,11 +737,14 @@ int main(int argc, char **argv)
     /*** ROS subscribe initialization ***/
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl1;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl2;
+    // auto qos = rclcpp::SensorDataQoS();
+    rclcpp::QoS qos(2000000);
+    qos.best_effort();
     if (lidar_type == AVIA)
-        sub_pcl1 = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(lidar_topic, 1000, livox_pcl_cbk);
+        sub_pcl1 = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(lidar_topic, qos, livox_pcl_cbk);
     else
-        sub_pcl2 = node->create_subscription<sensor_msgs::msg::PointCloud2>(lidar_topic, 1000, standard_pcl_cbk);
-    auto sub_imu = node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 1000, imu_cbk);
+        sub_pcl2 = node->create_subscription<sensor_msgs::msg::PointCloud2>(lidar_topic, qos, standard_pcl_cbk);
+    auto sub_imu = node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, qos, imu_cbk);
     auto sub_gnss = node->create_subscription<sensor_msgs::msg::NavSatFix>(gnss_topic, 1000, gnss_cbk);
     pubLaserCloudFull = node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 1000);
     pubLidarOdom = node->create_publisher<nav_msgs::msg::Odometry>("/lidar_localization", 1000);

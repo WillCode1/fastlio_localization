@@ -9,6 +9,7 @@ fastlio_localization:
 
         lidar_type: 1                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR, 
         scan_line: 6
+        timestamp_unit: 2
         blind: 0.2
         det_range: 70.0
 
@@ -18,9 +19,9 @@ fastlio_localization:
         # fastlio
         point_skip_num: 4
         space_down_sample: true
-        surf_frame_ds_res: 0.2
+        surf_frame_ds_res: 0.5
         max_iteration: 3
-        ikdtree_resolution: 0.2
+        ikdtree_resolution: 0.5
         lidar_model_search_range: 5.
         lidar_meas_cov: 0.001
         cube_side_length: 1000
@@ -49,7 +50,10 @@ fastlio_localization:
         lidar_tf_broadcast: false
         imu_tf_broadcast: false
 
-        map_path: "/home/kshg/code/slam_ws/src/slam/fastlio_localization/PCD/"
+        # map_path: "/home/will/tmp/qc2/"
+        map_path: "/home/will/tmp/out_bag/"
+        # map_path: "/home/will/tmp/test/"
+        # map_path: "/home/kshg/code/slam_ws/src/slam/fastlio_localization/PCD/"
         # map_path: "/home/chery/tmp/"
         relocate_use_last_pose: false
         # last_pose_record_path: "/home/will/last_pose_record.txt"
@@ -78,8 +82,8 @@ fastlio_localization:
 
         ## Angular search range [rad]
         # 6.28 input is converted to 2*M_PI
-        bbs3d_min_rpy: [-0.02,-0.02,0.0] # [roll, pitch, yaw]
-        bbs3d_max_rpy: [0.02,0.02,6.28] # [roll, pitch, yaw]
+        bbs3d_min_rpy: [-0.04,-0.04,0.0] # [roll, pitch, yaw]
+        bbs3d_max_rpy: [0.04,0.04,6.28] # [roll, pitch, yaw]
 
         ## Score threshold
         # score_threshold = floor(src_points.size() * score_threshold_percentage)
@@ -105,7 +109,7 @@ fastlio_localization:
         ## Final align (evaluate the error)
         bbs3d_use_gicp: false
 
-        bnb3d_linear_xy_window_size: 10.   # meter
+        bnb3d_linear_xy_window_size: 8.   # meter
         bnb3d_linear_z_window_size: 0.5  # meter
         bnb3d_angular_search_window: 180.  # degree 0~180
         bnb3d_pc_resolutions: [0.3, 0.5, 0.8]
@@ -129,4 +133,4 @@ fastlio_localization:
         gicp_search_radius: 0.5
         gicp_teps: 1.0e-4
         gicp_feps: 0.001
-        gicp_fitness_score: 0.3
+        gicp_fitness_score: 5.3
