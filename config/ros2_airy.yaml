@@ -1,15 +1,15 @@
 fastlio_localization:
     ros__parameters:
-        lidar_topic:  "/livox/lidar"
-        imu_topic:  "/livox/imu"
+        lidar_topic:  "/rslidar_points"
+        imu_topic:  "/rslidar_imu_data"
         map_frame:  "map"
         lidar_frame:  "lidar"
         baselink_frame:  "base_link"
         timedelay_lidar2imu: 0.0 # Time offset between lidar and IMU calibrated by other algorithms, e.g. LI-Init (can be found in README).
 
         lidar_type: 2                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR, 
-        scan_line: 6
-        timestamp_unit: 3
+        scan_line: 96
+        timestamp_unit: 0
         blind: 0.2
         det_range: 70.0
 
@@ -32,11 +32,11 @@ fastlio_localization:
         b_acc_cov: 0.0001
         b_gyr_cov: 0.0001
         extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
-        # extrinsic_T: [ 0.04165, 0.02326, -0.0284 ]  # avia
-        extrinsic_T: [ -0.011, -0.02329, 0.04412 ]  # mid360
-        extrinsic_R: [ 1., 0., 0.,
-                       0., 1., 0.,
-                       0., 0., 1.]
+        # lidar -> imu = lidar->base * base->imu
+        extrinsic_T: [ 0.0042, -0.015, 0.011 ]
+        extrinsic_R: [ 0.0371031, -0.999192, 0.0154193,
+                       -0.999305, -0.037043, 0.00416679,
+                       -0.00359224, -0.0155632, -0.999872 ]
 
         # imu -> gnss
         extrinsicT_imu2gnss: [ 0., 0., 0. ]
@@ -50,7 +50,7 @@ fastlio_localization:
         lidar_tf_broadcast: false
         imu_tf_broadcast: false
 
-        map_path: "/home/will/tmp/test/"
+        map_path: "/home/will/tmp/out_bag/"
         relocate_use_last_pose: false
         # last_pose_record_path: "/home/will/last_pose_record.txt"
         location_log_enable: false
