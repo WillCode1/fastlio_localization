@@ -1,5 +1,6 @@
 #include "system/System.hpp"
 #include <rclcpp/rclcpp.hpp>
+#include <limits>
 
 inline void load_ros_parameters(rclcpp::Node::SharedPtr &node, bool &path_en, bool &scan_pub_en, bool &dense_pub_en, bool &lidar_tf_broadcast, bool &imu_tf_broadcast,
                                 std::string &lidar_topic, std::string &imu_topic, std::string &gnss_topic, std::string &map_frame, std::string &lidar_frame, std::string &baselink_frame)
@@ -92,6 +93,22 @@ inline void load_parameters(rclcpp::Node::SharedPtr &node, System &slam, int &li
 
         node->get_parameter("algorithm_type", slam.relocalization->algorithm_type);
 
+        auto &manual = slam.relocalization->manual_options;
+        manual.search_x = node->declare_parameter<double>("manual_search_x", manual.search_x);
+        manual.search_y = node->declare_parameter<double>("manual_search_y", manual.search_y);
+        manual.search_yaw_deg = node->declare_parameter<double>("manual_search_yaw_deg", manual.search_yaw_deg);
+        slam.relocalization->manual_initial_z = node->declare_parameter<double>("manual_initial_z", slam.relocalization->manual_initial_z);
+
+        slam.relocalization->ndt_min_confidence = node->declare_parameter<double>("ndt_min_confidence", NdtMatcher::kDefaultMinConfidence);
+        auto &origin = utm_coordinate::utm_origin;
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        origin.zone = node->declare_parameter<std::string>("utm_origin_zone", "");
+        origin.east = node->declare_parameter<double>("utm_origin_east", missing);
+        origin.north = node->declare_parameter<double>("utm_origin_north", missing);
+        origin.up = node->declare_parameter<double>("utm_origin_up", missing);
+        utm_coordinate::origin_setted = !origin.zone.empty() && std::isfinite(origin.east) &&
+                                        std::isfinite(origin.north) && std::isfinite(origin.up);
+
         BBS3DOptions bbs3d_option;
         node->declare_parameter("bbs3d_min_level_res", 1.0);
         node->declare_parameter("bbs3d_max_level", 6);
@@ -119,53 +136,15 @@ inline void load_parameters(rclcpp::Node::SharedPtr &node, System &slam, int &li
         node->get_parameter("bbs3d_max_scan_range", bbs3d_option.max_scan_range);
         node->get_parameter("bbs3d_timeout_msec", bbs3d_option.timeout_msec);
         node->get_parameter("bbs3d_use_gicp", bbs3d_option.use_gicp);
-        if (!fs::exists(bbs3d_option.tar_path + "/voxelmaps_coords"))
+        if (slam.relocalization->algorithm_type == "bbs3d")
         {
-            std::string cmd = "ros2 run fastlio_localization voxelmaps_saver --ros-args -p map_path:=" + slam.map_path + " -p min_level_res:=" + std::to_string(bbs3d_option.min_level_res) + " -p max_level:=" + std::to_string(bbs3d_option.max_level);
-            int ret = std::system(cmd.c_str());
+            if (!fs::exists(bbs3d_option.tar_path + "/voxelmaps_coords"))
+            {
+                std::string cmd = "ros2 run fastlio_localization voxelmaps_saver --ros-args -p map_path:=" + slam.map_path + " -p min_level_res:=" + std::to_string(bbs3d_option.min_level_res) + " -p max_level:=" + std::to_string(bbs3d_option.max_level);
+                int ret = std::system(cmd.c_str());
+            }
+            slam.relocalization->bbs3d.load_config(bbs3d_option);
         }
-        slam.relocalization->bbs3d.load_config(bbs3d_option);
-
-        BnbOptions match_option;
-        node->declare_parameter("bnb3d_linear_xy_window_size", 10.);
-        node->declare_parameter("bnb3d_linear_z_window_size", 1.);
-        node->declare_parameter("bnb3d_angular_search_window", 30.);
-        node->declare_parameter("bnb3d_pc_resolutions", vector<double>());
-        node->declare_parameter("bnb3d_bnb_depth", 5);
-        node->declare_parameter("bnb3d_min_score", 0.1);
-        node->declare_parameter("bnb3d_enough_score", 0.8);
-        node->declare_parameter("bnb3d_min_xy_resolution", 0.2);
-        node->declare_parameter("bnb3d_min_z_resolution", 0.1);
-        node->declare_parameter("bnb3d_min_angular_resolution", 0.1);
-        node->declare_parameter("bnb3d_filter_size_scan", 0.1);
-        node->declare_parameter("bnb3d_debug_mode", false);
-
-        node->get_parameter("bnb3d_linear_xy_window_size", match_option.linear_xy_window_size);
-        node->get_parameter("bnb3d_linear_z_window_size", match_option.linear_z_window_size);
-        node->get_parameter("bnb3d_angular_search_window", match_option.angular_search_window);
-        node->get_parameter("bnb3d_pc_resolutions", match_option.pc_resolutions);
-        node->get_parameter("bnb3d_depth", match_option.bnb_depth);
-        node->get_parameter("bnb3d_min_score", match_option.min_score);
-        node->get_parameter("bnb3d_enough_score", match_option.enough_score);
-        node->get_parameter("bnb3d_min_xy_resolution", match_option.min_xy_resolution);
-        node->get_parameter("bnb3d_min_z_resolution", match_option.min_z_resolution);
-        node->get_parameter("bnb3d_min_angular_resolution", match_option.min_angular_resolution);
-        node->get_parameter("bnb3d_filter_size_scan", match_option.filter_size_scan);
-        node->get_parameter("bnb3d_debug_mode", match_option.debug_mode);
-
-        node->get_parameter("extrinsic_T", extrinT);
-        node->get_parameter("extrinsic_R", extrinR);
-        extrinT_eigen << VEC_FROM_ARRAY(extrinT);
-        extrinR_eigen << MAT_FROM_ARRAY(extrinR);
-        V3D ext_rpy = EigenMath::RotationMatrix2RPY(extrinR_eigen);
-        Pose lidar_extrinsic;
-        lidar_extrinsic.x = extrinT_eigen.x();
-        lidar_extrinsic.y = extrinT_eigen.y();
-        lidar_extrinsic.z = extrinT_eigen.z();
-        lidar_extrinsic.roll = ext_rpy.x();
-        lidar_extrinsic.pitch = ext_rpy.y();
-        lidar_extrinsic.yaw = ext_rpy.z();
-        slam.relocalization->set_bnb3d_param(match_option, lidar_extrinsic);
 
         double step_size, resolution;
         node->declare_parameter("ndt_step_size", 0.1);
@@ -288,6 +267,7 @@ inline void load_parameters(rclcpp::Node::SharedPtr &node, System &slam, int &li
     extrinT_eigen << VEC_FROM_ARRAY(extrinT);
     extrinR_eigen << MAT_FROM_ARRAY(extrinR);
     slam.frontend->set_extrinsic(extrinT_eigen, extrinR_eigen);
+    slam.relocalization->set_lidar_extrinsic(extrinT_eigen, extrinR_eigen);
 
     slam.init_system_mode();
 }

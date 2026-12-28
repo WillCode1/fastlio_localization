@@ -34,7 +34,6 @@ std::string baselink_frame;
 FILE *location_log = nullptr;
 FILE *last_pose_record = nullptr;
 
-double lidar_turnover_roll, lidar_turnover_pitch;
 bool path_en = true, scan_pub_en = false, dense_pub_en = false, lidar_tf_broadcast = false, imu_tf_broadcast = false;
 rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull;
 rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubLidarOdom;
@@ -344,14 +343,23 @@ void publish_imu_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr &pubPath
 #ifdef gnss_with_direction
 void gnss_cbk(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-    slam.relocalization->gnss_pose = GnssPose(msg->header.stamp.sec + msg->header.stamp.nanosec * 1.0e-9,
+    slam.relocalization->set_gnss_pose(GnssPose(msg->header.stamp.sec + msg->header.stamp.nanosec * 1.0e-9,
                                               V3D(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z),
-                                              QD(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x, msg->pose.pose.orientation.y, msg->pose.pose.orientation.z));
+                                              QD(msg->pose.pose.orientation.w, msg->pose.pose.orientation.x, msg->pose.pose.orientation.y, msg->pose.pose.orientation.z)), true);
 }
 #else
 void gnss_cbk(const sensor_msgs::msg::NavSatFix::SharedPtr msg)
 {
-    slam.relocalization->gnss_pose = GnssPose(msg->header.stamp.sec + msg->header.stamp.nanosec * 1.0e-9, V3D(msg->latitude, msg->longitude, msg->altitude));
+    // NavSatFix is WGS84; the matching seed must be in the map's metric frame.
+    const V3D llh(msg->latitude, msg->longitude, msg->altitude);
+    if (!utm_coordinate::origin_setted || msg->status.status < 0 || !llh.allFinite() ||
+        msg->latitude < -80 || msg->latitude > 84 || std::abs(msg->longitude) > 180)
+    {
+        slam.relocalization->clear_gnss_pose();
+        return;
+    }
+    const auto pos = utm_coordinate::LLAtoUTM2(llh);
+    slam.relocalization->set_gnss_pose(GnssPose(rclcpp::Time(msg->header.stamp).seconds(), pos), false);
 }
 #endif
 
@@ -361,43 +369,13 @@ bool load_last_pose(const PointCloudType::Ptr &scan)
     if (!use_last_pose)
         return false;
     use_last_pose = false;
-    LOG_WARN("relocate try to use last pose!");
-
-    fseek(last_pose_record, 0, SEEK_SET);
-    Eigen::Quaterniond quat;
-    Eigen::Vector3d pos;
-    auto res = fscanf(last_pose_record, "last_pose(xyz,rpy):( %lf %lf %lf %lf %lf %lf %lf )end!\n",
-                      &pos.x(), &pos.y(), &pos.z(), &quat.w(), &quat.x(), &quat.y(), &quat.z());
-    Eigen::Matrix4d imu_pose = Eigen::Matrix4d::Identity();
-    imu_pose.topLeftCorner(3, 3) = quat.normalized().toRotationMatrix();
-    imu_pose.topRightCorner(3, 1) = pos;
-    slam.frontend->reset_state(imu_pose);
-
-    if (res == -1)
-    {
-        LOG_ERROR("can't find last pose! parse error!");
+    Eigen::Matrix4d recovered;
+    if (!slam.relocalization->recover_last_pose(last_pose_record, scan, recovered))
         return false;
-    }
-    double bnb_score = 0, ndt_score = 0;
-    Timer timer;
-    slam.relocalization->get_pose_score(imu_pose, scan, bnb_score, ndt_score);
-    if (bnb_score < 0.4)
-    {
-        LOG_ERROR("bnb_score too small = %.3f, should be greater than = %.3f!", bnb_score, 0.8);
-        return false;
-    }
-    else if (ndt_score > 0.2)
-    {
-        LOG_ERROR("ndt_score too high = %.3f, should be less than = %.3f!", ndt_score, 0.1);
-        return false;
-    }
-    else
-    {
-        LOG_WARN("relocate use last pose successfully! bnb_score = %.3f, ndt_score = %.3f. cost time = %.2lf ms.", bnb_score, ndt_score, timer.elapsedLast());
-        slam.system_state_vaild = true;
-    }
-
-    return slam.system_state_vaild;
+    slam.frontend->reset_state(recovered);
+    slam.system_state_vaild = true;
+    LOG_WARN("relocate use last pose successfully!");
+    return true;
 }
 
 void sensor_data_process()
@@ -423,23 +401,26 @@ void sensor_data_process()
         else if (!slam.run_relocalization_thread)
         {
             if (slam.relocalization_thread.joinable())
-            {
                 slam.relocalization_thread.join();
-                measures_cache.clear();
-                LOG_WARN("measures cache clear!");
-            }
+#ifdef MEASURES_BUFFER
+            // Discard measurements preceding the new seed, even after a click joined the worker.
+            measures_cache.clear();
+#endif
 
             PointCloudType::Ptr cur_scan(new PointCloudType);
             *cur_scan = *slam.frontend->measures->lidar;
-            V3D preset_gravity = V3D(0, 0, -1);
             QD rot_init;
-            slam.frontend->imu->lidar_gravity_align(*slam.frontend->measures, preset_gravity, rot_init);
-            rot_init.normalize();
-            auto rpy = EigenMath::Quaternion2RPY(rot_init);
-            slam.relocalization->bbs3d.reset_rpy(rpy);
-            lidar_turnover_roll = rpy.x();
-            lidar_turnover_pitch = rpy.y();
-            LOG_WARN("lidar roll = %lf, pitch = %lf.", RAD2DEG(rpy.x()), RAD2DEG(rpy.y()));
+            if (!slam.frontend->imu->lidar_gravity_align(*slam.frontend->measures, V3D(0, 0, -1), rot_init))
+            {
+                LOG_WARN("Invalid IMU gravity measurement; waiting for the next scan.");
+                return;
+            }
+            const auto rpy = EigenMath::Quaternion2RPY(rot_init.normalized());
+            if (slam.relocalization->algorithm_type == "bbs3d")
+                slam.relocalization->bbs3d.reset_rpy(rpy);
+            slam.relocalization->update_imu_tilt(rpy);
+            LOG_DEBUG("IMU roll = %lf, pitch = %lf.", RAD2DEG(rpy.x()), RAD2DEG(rpy.y()));
+            slam.run_relocalization_thread = true;
             slam.relocalization_thread = std::thread(&System::run_relocalization, &slam, cur_scan, slam.frontend->measures->lidar_beg_time);
         }
         // publish_module_status(slam.frontend->measures->lidar_end_time, robot_msgs::Level::WARN);
@@ -674,15 +655,14 @@ void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::Sh
     const auto &ori = msg->pose.pose.orientation;
     Eigen::Quaterniond quat(ori.w, ori.x, ori.y, ori.z);
     auto rpy = EigenMath::Quaternion2RPY(quat);
-    // prior pose in map(imu pose)
-    Pose init_pose;
-    init_pose.x = pose.position.x;
-    init_pose.y = pose.position.y;
-    init_pose.z = pose.position.z;
-    init_pose.roll = lidar_turnover_roll;
-    init_pose.pitch = lidar_turnover_pitch;
-    init_pose.yaw = rpy.z();
-    slam.relocalization->set_init_pose(init_pose);
+    if (slam.relocalization->algorithm_type == "manually_set")
+    {
+        // A second RViz click supersedes even a just-completed initialization.
+        if (slam.relocalization_thread.joinable())
+            slam.relocalization_thread.join();
+        slam.system_state_vaild = false;
+    }
+    slam.relocalization->set_init_pose(V3D(pose.position.x, pose.position.y, pose.position.z), rpy.z());
 }
 
 int main(int argc, char **argv)
@@ -698,10 +678,6 @@ int main(int argc, char **argv)
     std::string last_pose_record_path;
     std::string location_log_save_path;
 
-    node->declare_parameter("lidar_turnover_roll", 0.);
-    node->declare_parameter("lidar_turnover_pitch", 0.);
-    node->get_parameter("lidar_turnover_roll", lidar_turnover_roll);
-    node->get_parameter("lidar_turnover_pitch", lidar_turnover_pitch);
 
     load_log_parameters(node, relocate_use_last_pose, last_pose_record_path, location_log_enable, location_log_save_path);
 
@@ -745,7 +721,11 @@ int main(int argc, char **argv)
     else
         sub_pcl2 = node->create_subscription<sensor_msgs::msg::PointCloud2>(lidar_topic, qos, standard_pcl_cbk);
     auto sub_imu = node->create_subscription<sensor_msgs::msg::Imu>(imu_topic, qos, imu_cbk);
-    auto sub_gnss = node->create_subscription<sensor_msgs::msg::NavSatFix>(gnss_topic, 1000, gnss_cbk);
+#ifdef gnss_with_direction
+    auto sub_gnss = node->create_subscription<nav_msgs::msg::Odometry>(gnss_topic, rclcpp::SensorDataQoS(), gnss_cbk);
+#else
+    auto sub_gnss = node->create_subscription<sensor_msgs::msg::NavSatFix>(gnss_topic, rclcpp::SensorDataQoS(), gnss_cbk);
+#endif
     pubLaserCloudFull = node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 1000);
     pubLidarOdom = node->create_publisher<nav_msgs::msg::Odometry>("/lidar_localization", 1000);
     pubImuOdom = node->create_publisher<nav_msgs::msg::Odometry>("/imu_localization", 1000);
@@ -766,7 +746,7 @@ int main(int argc, char **argv)
 
     rclcpp::spin(node);
 
-	if (relocate_use_last_pose)
+	if (last_pose_record)
         fclose(last_pose_record);
     if (location_log_enable && location_log)
         fclose(location_log);

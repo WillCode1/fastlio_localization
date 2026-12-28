@@ -64,8 +64,12 @@ fastlio_localization:
         algorithm_type: "bbs3d"
         # algorithm_type: "scan_context"
         # algorithm_type: "manually_set"
-        lidar_turnover_roll: 0.
-        lidar_turnover_pitch: 0.
+        # Manual NDT coarse search radii about /initialpose (map axes).
+        manual_search_x: 5.0          # +/- m, 0..20, multiples of 0.5
+        manual_search_y: 5.0          # +/- m, 0..20, multiples of 0.5
+        manual_search_yaw_deg: 60.0   # +/- degrees, 0..180
+        manual_initial_z: 0.0         # IMU height in map (m) for a 2D click with z=0
+        ndt_min_confidence: 1.8       # Shared by manual, GNSS, Scan Context and last-pose recovery
 
         utm_origin_zone: "51N"
         utm_origin_east: 536808.26993
@@ -108,21 +112,6 @@ fastlio_localization:
 
         ## Final align (evaluate the error)
         bbs3d_use_gicp: false
-
-        bnb3d_linear_xy_window_size: 8.   # meter
-        bnb3d_linear_z_window_size: 0.5  # meter
-        bnb3d_angular_search_window: 180.  # degree 0~180
-        bnb3d_pc_resolutions: [0.3, 0.5, 0.8]
-        bnb3d_depth: 3
-        bnb3d_min_score: 0.3
-        bnb3d_enough_score: 0.7
-
-        bnb3d_min_xy_resolution: 0.2
-        bnb3d_min_z_resolution: 0.1
-        bnb3d_min_angular_resolution: 5.   # degree
-
-        bnb3d_filter_size_scan: 2.0
-        bnb3d_debug_mode: false
 
         ndt_step_size: 0.1
         ndt_resolution: 1.

@@ -1,6 +1,7 @@
 #pragma once
 #include <omp.h>
 #include <mutex>
+#include <optional>
 #include <math.h>
 #include <thread>
 #include <Eigen/Core>
@@ -43,6 +44,12 @@ public:
         auto lidar_meas_model = [&](state_ikfom &a, esekfom::fastlio_datastruct<double> &b) { this->lidar_meas_model(a, b); };
         kf.init_dyn_share(get_f, df_dx, df_dw, lidar_meas_model, num_max_iterations, epsi);
 
+        reset_covariance();
+    }
+
+private:
+    void reset_covariance()
+    {
         Eigen::Matrix<double, 23, 23> init_P;
         init_P.setIdentity();
         init_P.block<3, 3>(6, 6).diagonal() << 0.00001, 0.00001, 0.00001; // lidar和imu外参旋转量协方差
@@ -53,6 +60,7 @@ public:
         kf.change_P(init_P);
     }
 
+public:
     virtual void set_extrinsic(const V3D &transl, const M3D &rot)
     {
         // imu = R * lidar + t
@@ -86,6 +94,11 @@ public:
         state.rot.coeffs() = Vector4d(fine_tune_quat.x(), fine_tune_quat.y(), fine_tune_quat.z(), fine_tune_quat.w());
         imu_state = state;
         kf.change_x(state);
+        reset_covariance();
+
+        // 新位姿不能沿用上次定位的积分时间和测量，保留已完成的 IMU 标定。
+        imu->reset_integration_history();
+        last_odom_imu_.reset();
     }
 
     virtual void cache_imu_data(double timestamp, const V3D &angular_velocity, const V3D &linear_acceleration)
@@ -312,30 +325,31 @@ public:
 
     virtual state_ikfom integrate_imu_odom(const ImuData &imu_meas)
     {
-        static double last_time = 0;
-        static V3D last_acc = V3D::Zero();
-        static V3D last_gyro = V3D::Zero();
+        if (!std::isfinite(imu_meas.timestamp))
+            return imu_state;
 
-        double dt = 0;
+        // 重定位后的第一个样本只建立时间基准，不对等待期间做外推。
+        if (!last_odom_imu_)
+        {
+            last_odom_imu_ = imu_meas;
+            return imu_state;
+        }
+
+        const double dt = imu_meas.timestamp - last_odom_imu_->timestamp;
+        if (!ImuProcessor::valid_dt(dt))
+        {
+            LOG_WARN("Skip IMU odometry integration, dt = %f", dt);
+            if (dt > 0) // 断流后从新样本继续，重复和乱序样本不能回拨时钟。
+                last_odom_imu_ = imu_meas;
+            return imu_state;
+        }
+
         input_ikfom in;
-        if (last_time == 0)
-        {
-            in.acc = imu_meas.linear_acceleration;
-            in.gyro = imu_meas.angular_velocity;
-            dt = 1.0 / imu->imu_rate;
-        }
-        else
-        {
-            in.acc = 0.5 * (imu_meas.linear_acceleration + last_acc);
-            in.gyro = 0.5 * (imu_meas.angular_velocity + last_gyro);
-            dt = imu_meas.timestamp - last_time;
-        }
+        in.acc = 0.5 * (imu_meas.linear_acceleration + last_odom_imu_->linear_acceleration);
+        in.gyro = 0.5 * (imu_meas.angular_velocity + last_odom_imu_->angular_velocity);
         Eigen::Matrix<double, 24, 1> f = get_f(imu_state, in);
-
         imu_state.oplus(f, dt);
-        last_time = imu_meas.timestamp;
-        last_acc = imu_meas.linear_acceleration;
-        last_gyro = imu_meas.angular_velocity;
+        last_odom_imu_ = imu_meas;
         return imu_state;
     }
 
@@ -691,4 +705,5 @@ private:
 
     /*** for imu odom ***/
     state_ikfom imu_state;
+    std::optional<ImuData> last_odom_imu_;
 };

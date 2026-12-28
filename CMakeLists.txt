@@ -24,22 +24,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)|(aarch32)|(AARCH3
   if(N GREATER 8)
     add_definitions(-DMP_EN)
     add_definitions(-DMP_PROC_NUM=4)
-    add_definitions(-DBNB_PROC_NUM=6)
     message("core for MP: 4")
   elseif(N GREATER 6)
     add_definitions(-DMP_EN)
     add_definitions(-DMP_PROC_NUM=3)
-    add_definitions(-DBNB_PROC_NUM=4)
     message("core for MP: 3")
   else()
     add_definitions(-DMP_EN)
     add_definitions(-DMP_PROC_NUM=2)
-    add_definitions(-DBNB_PROC_NUM=2)
     message("core for MP: 2")
   endif()
 else()
   add_definitions(-DMP_PROC_NUM=1)
-  add_definitions(-DBNB_PROC_NUM=1)
 endif()
 
 find_package(OpenMP QUIET)
@@ -108,6 +104,7 @@ if(ROS_EDITION STREQUAL "ROS1")
   )
 
   add_library(${PROJECT_NAME} SHARED
+    src/ndt_matcher.cpp
     include/ikd-Tree/ikd_Tree.cpp
     include/global_localization/scancontext/Scancontext.cpp
     include/global_localization/InitCoordinate.cpp
@@ -177,6 +174,7 @@ else(ROS_EDITION STREQUAL "ROS2")
   ament_package()
 
   add_executable(fastlio_localization_ros2 src/ros2_main.cpp
+    src/ndt_matcher.cpp
     include/ikd-Tree/ikd_Tree.cpp
     include/global_localization/scancontext/Scancontext.cpp
     include/global_localization/InitCoordinate.cpp

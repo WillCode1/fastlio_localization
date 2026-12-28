@@ -6,8 +6,7 @@ ImuProcessor::ImuProcessor()
   init_iter_num = 1;
   mean_acc = V3D(0, 0, -1.0);
   mean_gyr = V3D(0, 0, 0);
-  angvel_last = ZERO3D;
-  last_imu_.reset(new ImuData());
+  reset_integration_history();
 }
 
 ImuProcessor::~ImuProcessor() {}
@@ -17,11 +16,18 @@ void ImuProcessor::Reset()
   LOG_WARN("Reset ImuProcessor");
   mean_acc = V3D(0, 0, -1.0);
   mean_gyr = V3D(0, 0, 0);
-  angvel_last = ZERO3D;
   imu_need_init_ = true;
   init_iter_num = 1;
+  reset_integration_history();
+}
+
+void ImuProcessor::reset_integration_history()
+{
+  last_imu_.reset();
+  last_lidar_end_time_ = 0.0;
+  angvel_last.setZero();
+  acc_s_last.setZero();
   imu_states.clear();
-  last_imu_.reset(new ImuData());
 }
 
 void ImuProcessor::set_imu_cov(const Eigen::Matrix<double, 12, 12> &imu_cov)
@@ -71,7 +77,10 @@ void ImuProcessor::UndistortPcl(const MeasureCollection &meas, esekfom::esekf<st
 {
   /*** add the imu of the last frame-tail to the of current frame-head ***/
   auto v_imu = meas.imu;                                 // 拿到当前的imu数据
-  v_imu.push_front(last_imu_);                           // 将上一帧最后尾部的imu添加到当前帧头部的imu
+  if (last_imu_)
+    v_imu.push_front(last_imu_);
+  else
+    last_lidar_end_time_ = meas.lidar_beg_time; // 首帧仅使用新位姿对应扫描内的 IMU
   const double &imu_end_time = v_imu.back()->timestamp;  // 拿到当前帧尾部的imu的时间
   const double &pcl_beg_time = meas.lidar_beg_time;      // 当前帧pcl的开始时间
   const double &pcl_end_time = meas.lidar_end_time;      // 当前帧pcl的结束时间
@@ -90,12 +99,13 @@ void ImuProcessor::UndistortPcl(const MeasureCollection &meas, esekfom::esekf<st
   double dt = 0;
 
   input_ikfom in;
+  bool have_input = false;
   for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++)
   {
     auto &&head = *(it_imu);
     auto &&tail = *(it_imu + 1);
 
-    if (tail->timestamp < last_lidar_end_time_)
+    if (tail->timestamp <= last_lidar_end_time_)
       continue;
 
     // 中值积分
@@ -118,7 +128,13 @@ void ImuProcessor::UndistortPcl(const MeasureCollection &meas, esekfom::esekf<st
       dt = tail->timestamp - head->timestamp;
     }
 
-    LOG_ERROR_COND(dt > 0.05, "warning: imu dt error, = %f", dt);
+    if (!valid_dt(dt))
+    {
+      LOG_WARN("Skip IMU prediction, dt = %f", dt);
+      have_input = false;
+      continue;
+    }
+    have_input = true;
 
     in.acc = acc_avr;
     in.gyro = angvel_avr;
@@ -134,10 +150,11 @@ void ImuProcessor::UndistortPcl(const MeasureCollection &meas, esekfom::esekf<st
 
   /*** calculated the pos and attitude prediction at the frame-end ***/
   // 把最后一帧IMU测量和当前帧最后一个点之间的也补上
-  // 判断雷达结束时间是否晚于IMU，最后一个IMU时刻可能早于雷达末尾 也可能晚于雷达末尾
-  double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
-  dt = note * (pcl_end_time - imu_end_time);
-  kf_state.predict(dt, Q, in);
+  dt = pcl_end_time - imu_end_time;
+  if (have_input && valid_dt(dt))
+    kf_state.predict(dt, Q, in);
+  else if (dt != 0.0 && !valid_dt(dt))
+    LOG_WARN("Skip IMU frame-end prediction, dt = %f", dt);
 
   imu_state = kf_state.get_x();        // 当前帧最后一个点状态
   last_imu_ = meas.imu.back();         // 保存最后一个IMU测量，以便于下一帧使用
@@ -211,8 +228,6 @@ void ImuProcessor::Process(const MeasureCollection &meas, esekfom::esekf<state_i
   {
     /// The very first lidar frame
     IMU_init(meas, init_iter_num);
-
-    last_imu_ = meas.imu.back(); // 将最后一帧的imu数据传入last_imu_中，暂时没用到
 
     if (init_iter_num > MAX_INI_COUNT)
     {
@@ -307,8 +322,9 @@ void ImuProcessor::get_imu_init_rot(const V3D &preset_gravity, const V3D &meas_g
   rot_init = EigenMath::RPY2Quaternion(rpy);
 }
 
-void ImuProcessor::lidar_gravity_align(const MeasureCollection &meas, const V3D &preset_gravity, QD &rot_init)
+bool ImuProcessor::lidar_gravity_align(const MeasureCollection &meas, const V3D &preset_gravity, QD &rot_init)
 {
+  if (meas.imu.empty()) return false;
   V3D meas_gravity = V3D::Zero();
 
   for (const auto &imu : meas.imu)
@@ -319,5 +335,7 @@ void ImuProcessor::lidar_gravity_align(const MeasureCollection &meas, const V3D 
 
   meas_gravity /= meas.imu.size();
 
+  if (!meas_gravity.allFinite() || meas_gravity.squaredNorm() < 1e-12) return false;
   get_imu_init_rot(preset_gravity, meas_gravity, rot_init);
+  return rot_init.coeffs().allFinite() && rot_init.squaredNorm() > 1e-12;
 }

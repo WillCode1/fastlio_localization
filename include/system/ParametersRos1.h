@@ -59,6 +59,14 @@ inline void load_parameters(System &slam, int &lidar_type)
 
         ros::param::param("relocalization_cfg/algorithm_type", slam.relocalization->algorithm_type, std::string("UNKONW"));
 
+        auto &manual = slam.relocalization->manual_options;
+        ros::param::param("relocalization_cfg/manual_search_x", manual.search_x, manual.search_x);
+        ros::param::param("relocalization_cfg/manual_search_y", manual.search_y, manual.search_y);
+        ros::param::param("relocalization_cfg/manual_search_yaw_deg", manual.search_yaw_deg, manual.search_yaw_deg);
+        ros::param::param("relocalization_cfg/manual_initial_z", slam.relocalization->manual_initial_z, slam.relocalization->manual_initial_z);
+
+        ros::param::param("relocalization_cfg/ndt_min_confidence", slam.relocalization->ndt_min_confidence, NdtMatcher::kDefaultMinConfidence);
+
         BBS3DOptions bbs3d_option;
         bbs3d_option.tar_path = slam.map_path;
         ros::param::param("bbs3d/min_level_res", bbs3d_option.min_level_res, 1.0);
@@ -73,40 +81,15 @@ inline void load_parameters(System &slam, int &lidar_type)
         ros::param::param("bbs3d/max_scan_range", bbs3d_option.max_scan_range, 100.0);
         ros::param::param("bbs3d/timeout_msec", bbs3d_option.timeout_msec, 0);
         ros::param::param("bbs3d/use_gicp", bbs3d_option.use_gicp, false);
-        if (!fs::exists(bbs3d_option.tar_path + "/voxelmaps_coords"))
+        if (slam.relocalization->algorithm_type == "bbs3d")
         {
-            std::string cmd = "rosrun fastlio_localization voxelmaps_saver _map_path:=" + slam.map_path + " _min_level_res:=" + std::to_string(bbs3d_option.min_level_res) + " _max_level:=" + std::to_string(bbs3d_option.max_level);
-            int ret = std::system(cmd.c_str());
+            if (!fs::exists(bbs3d_option.tar_path + "/voxelmaps_coords"))
+            {
+                std::string cmd = "rosrun fastlio_localization voxelmaps_saver _map_path:=" + slam.map_path + " _min_level_res:=" + std::to_string(bbs3d_option.min_level_res) + " _max_level:=" + std::to_string(bbs3d_option.max_level);
+                int ret = std::system(cmd.c_str());
+            }
+            slam.relocalization->bbs3d.load_config(bbs3d_option);
         }
-        slam.relocalization->bbs3d.load_config(bbs3d_option);
-
-        BnbOptions match_option;
-        ros::param::param("bnb3d/linear_xy_window_size", match_option.linear_xy_window_size, 10.);
-        ros::param::param("bnb3d/linear_z_window_size", match_option.linear_z_window_size, 1.);
-        ros::param::param("bnb3d/angular_search_window", match_option.angular_search_window, 30.);
-        ros::param::param("bnb3d/pc_resolutions", match_option.pc_resolutions, vector<double>());
-        ros::param::param("bnb3d/bnb_depth", match_option.bnb_depth, 5);
-        ros::param::param("bnb3d/min_score", match_option.min_score, 0.1);
-        ros::param::param("bnb3d/enough_score", match_option.enough_score, 0.8);
-        ros::param::param("bnb3d/min_xy_resolution", match_option.min_xy_resolution, 0.2);
-        ros::param::param("bnb3d/min_z_resolution", match_option.min_z_resolution, 0.1);
-        ros::param::param("bnb3d/min_angular_resolution", match_option.min_angular_resolution, 0.1);
-        ros::param::param("bnb3d/filter_size_scan", match_option.filter_size_scan, 0.1);
-        ros::param::param("bnb3d/debug_mode", match_option.debug_mode, false);
-
-        ros::param::param("mapping/extrinsic_T", extrinT, vector<double>());
-        ros::param::param("mapping/extrinsic_R", extrinR, vector<double>());
-        extrinT_eigen << VEC_FROM_ARRAY(extrinT);
-        extrinR_eigen << MAT_FROM_ARRAY(extrinR);
-        V3D ext_rpy = EigenMath::RotationMatrix2RPY(extrinR_eigen);
-        Pose lidar_extrinsic;
-        lidar_extrinsic.x = extrinT_eigen.x();
-        lidar_extrinsic.y = extrinT_eigen.y();
-        lidar_extrinsic.z = extrinT_eigen.z();
-        lidar_extrinsic.roll = ext_rpy.x();
-        lidar_extrinsic.pitch = ext_rpy.y();
-        lidar_extrinsic.yaw = ext_rpy.z();
-        slam.relocalization->set_bnb3d_param(match_option, lidar_extrinsic);
 
         double step_size, resolution;
         ros::param::param("ndt/step_size", step_size, 0.1);
@@ -188,6 +171,7 @@ inline void load_parameters(System &slam, int &lidar_type)
     extrinT_eigen << VEC_FROM_ARRAY(extrinT);
     extrinR_eigen << MAT_FROM_ARRAY(extrinR);
     slam.frontend->set_extrinsic(extrinT_eigen, extrinR_eigen);
+    slam.relocalization->set_lidar_extrinsic(extrinT_eigen, extrinR_eigen);
 
     slam.init_system_mode();
 }

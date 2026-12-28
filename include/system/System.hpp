@@ -2,6 +2,7 @@
 #include <omp.h>
 #include <math.h>
 #include <thread>
+#include <atomic>
 #include "ikd-Tree/ikd_Tree.h"
 #include "frontend/FastlioOdometry.hpp"
 #include "frontend/PointlioOdometry.hpp"
@@ -18,6 +19,12 @@ public:
 
         feats_undistort.reset(new PointCloudType());
         global_map.reset(new PointCloudType());
+    }
+
+    ~System()
+    {
+        if (relocalization_thread.joinable())
+            relocalization_thread.join();
     }
 
     void init_system_mode()
@@ -46,21 +53,22 @@ public:
             std::exit(100);
         }
 
-        pcl::io::loadPCDFile(trajectory_path, *relocalization->trajectory_poses);
-        if (relocalization->trajectory_poses->points.size() < 10)
+        // Only Scan Context needs a map pose for each descriptor index.
+        if (relocalization->algorithm_type == "scan_context")
         {
-            LOG_ERROR("Too few point clouds! Please check the trajectory file.");
-            std::exit(100);
+            auto &poses = *relocalization->trajectory_poses;
+            if (access(trajectory_path.c_str(), R_OK) != 0 ||
+                pcl::io::loadPCDFile(trajectory_path, poses) != 0 || poses.size() < 10 ||
+                !relocalization->load_keyframe_descriptor(scd_path))
+            {
+                LOG_WARN("Scan Context needs matching trajectory poses and descriptors; falling back to manually_set.");
+                relocalization->algorithm_type = "manually_set";
+            }
+            else
+            {
+                LOG_INFO("Loaded %lu Scan Context keyframes.", poses.size());
+            }
         }
-        LOG_WARN("Load trajectory poses successfully! There are %lu poses.", relocalization->trajectory_poses->points.size());
-
-        if (relocalization->algorithm_type == "scan_context" && !relocalization->load_keyframe_descriptor(scd_path))
-        {
-            relocalization->algorithm_type = "manually_set";
-            LOG_ERROR("Load keyframe descriptor failed, set algorithm_type to manually_set!");
-        }
-        else
-            LOG_WARN("Load keyframe descriptor successfully! There are %lu descriptors.", relocalization->sc_manager->polarcontexts_.size());
 
 #if 0
         p2p = make_shared<Pcd2Pgm>(0.05, map_path + "/map");
@@ -69,6 +77,7 @@ public:
 
         /*** initialize the map kdtree ***/
         frontend->init_global_map(global_map);
+        LOG_INFO("Localization map ready");
     }
 
     bool run()
@@ -104,20 +113,14 @@ public:
                 frontend->reset_state(imu_pose);
                 system_state_vaild = true;
             }
-            else
-            {
-#ifdef DEDUB_MODE
-                frontend->reset_state(imu_pose);
-#endif
-            }
         }
         run_relocalization_thread = false;
         return system_state_vaild;
     }
 
 public:
-    bool system_state_vaild = false; // true: system ok
-    bool run_relocalization_thread = false;
+    std::atomic<bool> system_state_vaild{false}; // true: system ok
+    std::atomic<bool> run_relocalization_thread{false};
     std::thread relocalization_thread;
 
     /*** module ***/

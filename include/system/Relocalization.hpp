@@ -12,10 +12,14 @@
 #include <pcl/kdtree/impl/kdtree_flann.hpp>
 #include "system/Header.h"
 #include "GnssProcessor.hpp"
-#include "global_localization/bnb3d.h"
+#include <cstdio>
+#include <atomic>
+#include <mutex>
+#include <stdexcept>
+#include "global_localization/ndt_matcher.h"
 #include "global_localization/bbs3d.h"
 #include "global_localization/scancontext/Scancontext.h"
-// #define gnss_with_direction
+
 
 class Relocalization
 {
@@ -27,35 +31,71 @@ public:
     bool load_keyframe_descriptor(const std::string &path);
     bool run(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result, const double &lidar_beg_time);
 
-    void set_init_pose(const Pose &_manual_pose);
-    void set_bnb3d_param(const BnbOptions &match_option, const Pose &lidar_pose);
+    void set_init_pose(const V3D &position, double lidar_yaw);
+    void set_lidar_extrinsic(const V3D &transl, const M3D &rot)
+    {
+        imu_from_lidar.topLeftCorner<3, 3>() = rot;
+        imu_from_lidar.topRightCorner<3, 1>() = transl;
+    }
+    void set_gnss_pose(const GnssPose &pose, bool has_heading)
+    {
+        std::lock_guard<std::mutex> lock(gnss_mutex);
+        have_gnss = std::isfinite(pose.timestamp) && pose.gnss_position.allFinite() &&
+                    pose.gnss_quat.coeffs().allFinite() && pose.gnss_quat.norm() > 1e-8;
+        if (!have_gnss) return;
+        gnss_pose.timestamp = pose.timestamp;
+        gnss_pose.gnss_position = pose.gnss_position;
+        gnss_pose.gnss_quat = pose.gnss_quat;
+        gnss_has_heading = has_heading;
+    }
+    void clear_gnss_pose()
+    {
+        std::lock_guard<std::mutex> lock(gnss_mutex);
+        have_gnss = false;
+    }
+    bool recover_last_pose(FILE *file, const PointCloudType::Ptr &scan, Eigen::Matrix4d &result);
     void set_ndt_param(const double &_step_size, const double &_resolution);
     void set_gicp_param(bool _use_gicp, const double &filter_range, const double &gicp_ds, const double &search_radi, const double &tep, const double &fep, const double &fit_score);
     void add_keyframe_descriptor(const PointCloudType::Ptr thiskeyframe, const std::string &path);
-    void get_pose_score(const Eigen::Matrix4d &imu_pose, const PointCloudType::Ptr &scan, double &bnb_score, double &ndt_score);
 
     std::string algorithm_type = "UNKNOW";
-    BnbOptions bnb_option;
-    Pose manual_pose, lidar_extrinsic, rough_pose;
-    std::shared_ptr<BranchAndBoundMatcher3D> bnb3d;
+    NdtMatcher::Options manual_options;
+    double manual_initial_z = 0.0;
+    double ndt_min_confidence = NdtMatcher::kDefaultMinConfidence;
+    void update_imu_tilt(const V3D &rpy)
+    {
+        std::lock_guard<std::mutex> lock(manual_mutex);
+        imu_tilt = rpy.head<2>();
+        have_imu_tilt = imu_tilt.allFinite();
+    }
     BBS3D bbs3d;
 
     pcl::PointCloud<PointXYZIRPYT>::Ptr trajectory_poses;
     std::shared_ptr<ScanContext::SCManager> sc_manager; // scan context
 
-    GnssPose gnss_pose;
-    Eigen::Matrix4d extrinsic_imu2gnss;
-
 private:
-    bool fine_tune_pose(PointCloudType::Ptr scan, Eigen::Matrix4d &result, const Eigen::Matrix4d &lidar_ext, const double &score);
-    bool run_gnss_relocalization(PointCloudType::Ptr scan, Eigen::Matrix4d &result, const double &lidar_beg_time, const Eigen::Matrix4d &lidar_ext, double &score);
-    bool run_bbs3d(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score);
-    bool run_scan_context(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score);
-    bool run_manually_set(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score);
+    bool refine_bbs3d(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result);
+    bool run_bbs3d(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result);
+    bool run_scan_context(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result);
+    bool run_gnss_relocalization(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result, double time);
+    bool run_manually_set(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result);
+    bool match_seed(const char *source, const PointCloudType::Ptr &scan, const Eigen::Matrix4d &seed,
+                    const NdtMatcher::Options &options, Eigen::Matrix4d &result);
 
-    bool prior_pose_inited = false;
+    std::mutex gnss_mutex;
+    GnssPose gnss_pose;
+    bool have_gnss = false, gnss_has_heading = false;
+    Eigen::Matrix4d extrinsic_imu2gnss;
+    Eigen::Matrix4d imu_from_lidar = Eigen::Matrix4d::Identity();
+    std::mutex manual_mutex;
+    V3D manual_position = V3D::Zero();
+    Eigen::Vector2d imu_tilt = Eigen::Vector2d::Zero();
+    bool have_imu_tilt = false;
+    double manual_yaw = 0;
+    std::atomic<bool> prior_pose_inited{false};
+    std::unique_ptr<NdtMatcher> matcher;
 
-    // ndt
+    // Only BBS3D uses the original PCL refinement.
     double step_size = 0.1;
     double resolution = 1;
 
@@ -91,55 +131,52 @@ void Relocalization::set_extrinsic(const V3D &transl, const M3D &rot)
   extrinsic_imu2gnss.topRightCorner(3, 1) = transl;
 }
 
-bool Relocalization::run_gnss_relocalization(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const double &lidar_beg_time, const Eigen::Matrix4d &lidar_ext, double &score)
+bool Relocalization::match_seed(const char *source, const PointCloudType::Ptr &scan,
+                                 const Eigen::Matrix4d &seed, const NdtMatcher::Options &options,
+                                 Eigen::Matrix4d &result)
 {
-    Timer timer;
-    if (std::abs(lidar_beg_time - gnss_pose.timestamp) > 0.5)
-    {
-        LOG_WARN("gnss relocalization failed! time interval = %f.", lidar_beg_time - gnss_pose.timestamp);
+    if (!matcher || !scan || scan->empty() || !seed.allFinite())
         return false;
-    }
+    Timer timer;
+    const auto match = matcher->match(*scan, imu_from_lidar, seed, options);
+    LOG_WARN("NDT %s: candidates=%d trials=%d confidence=%.4f accepted=%d time=%.2f ms",
+             source, match.candidates, match.trials, match.confidence, int(match.accepted), timer.elapsedLast());
+    if (!match.accepted)
+        return false;
 
-    rough_mat = Eigen::Matrix4d::Identity();
-    rough_mat.topLeftCorner(3, 3) = gnss_pose.gnss_quat.toRotationMatrix();
-    rough_mat.topRightCorner(3, 1) = gnss_pose.gnss_position;
-    rough_mat *= extrinsic_imu2gnss;
-
-    EigenMath::DecomposeAffineMatrix(rough_mat, rough_pose.x, rough_pose.y, rough_pose.z, rough_pose.roll, rough_pose.pitch, rough_pose.yaw);
-    LOG_WARN("gnss relocalization success! pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf)!",
-             rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw));
-
-    bool bnb_success = true;
-    auto bnb_opt_tmp = bnb_option;
-    bnb_opt_tmp.min_score = 0.1;
-    bnb_opt_tmp.linear_xy_window_size = 2;
-    bnb_opt_tmp.linear_z_window_size = 0.5;
-    bnb_opt_tmp.min_xy_resolution = 0.2;
-    bnb_opt_tmp.min_z_resolution = 0.1;
-#ifdef gnss_with_direction
-    bnb_opt_tmp.angular_search_window = DEG2RAD(6);
-    bnb_opt_tmp.min_angular_resolution = DEG2RAD(1);
-#else
-    bnb_opt_tmp.angular_search_window = DEG2RAD(180);
-    bnb_opt_tmp.min_angular_resolution = DEG2RAD(5);
-#endif
-    if (!bnb3d->MatchWithMatchOptions(rough_pose, rough_pose, scan, bnb_opt_tmp, lidar_ext, score))
-    {
-        bnb_success = false;
-        LOG_ERROR("bnb_failed, when bnb min_score = %.2f!", bnb_opt_tmp.min_score);
-    }
-    if (bnb_success)
-    {
-        LOG_INFO("bnb_success!");
-        LOG_WARN("bnb_pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf), score_cnt = %d, time = %.2lf ms",
-                 rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw),
-                 bnb3d->sort_cnt, timer.elapsedLast());
-    }
+    result = match.pose;
+    V3D pos, rpy;
+    EigenMath::DecomposeAffineMatrix(result, pos, rpy);
+    LOG_WARN("NDT pose = (%.3f,%.3f,%.3f,%.3f,%.3f,%.3f)", pos.x(), pos.y(), pos.z(),
+             RAD2DEG(rpy.x()), RAD2DEG(rpy.y()), RAD2DEG(rpy.z()));
     return true;
 }
 
-bool Relocalization::run_bbs3d(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score)
+bool Relocalization::run_gnss_relocalization(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result, double time)
 {
+    Eigen::Matrix4d seed = Eigen::Matrix4d::Identity();
+    bool has_heading;
+    {
+        std::lock_guard<std::mutex> lock(gnss_mutex);
+        if (!have_gnss || !(std::abs(time - gnss_pose.timestamp) <= 0.5))
+            return false;
+        seed.topLeftCorner<3, 3>() = gnss_pose.gnss_quat.toRotationMatrix();
+        seed.topRightCorner<3, 1>() = gnss_pose.gnss_position;
+        has_heading = gnss_has_heading;
+    }
+    seed *= extrinsic_imu2gnss;
+    if (!has_heading)
+    {
+        // NavSatFix supplies no attitude. Use gravity for tilt and search a full turn.
+        std::lock_guard<std::mutex> lock(manual_mutex);
+        seed.topLeftCorner<3, 3>() = EigenMath::RPY2Quaternion(V3D(imu_tilt.x(), imu_tilt.y(), 0)).toRotationMatrix();
+    }
+    return match_seed("gnss", scan, seed, {2., 2., has_heading ? 6. : 180.}, result);
+}
+
+bool Relocalization::run_bbs3d(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result)
+{
+    Eigen::Matrix4d rough_mat;
     pcl::PointCloud<pcl::PointXYZ>::Ptr bbs_input(new pcl::PointCloud<pcl::PointXYZ>());
 
     pcl::PointXYZ tmp;
@@ -168,19 +205,14 @@ bool Relocalization::run_bbs3d(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_
         return false;
     }
 
-    // lidar pose -> imu pose
-    rough_mat *= lidar_ext.inverse();
-
-    EigenMath::DecomposeAffineMatrix(rough_mat, rough_pose.x, rough_pose.y, rough_pose.z, rough_pose.roll, rough_pose.pitch, rough_pose.yaw);
-    LOG_WARN("bbs3d success! res pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf)!",
-             rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw));
-
-    return true;
+    // BBS3D returns T_map_lidar; only the final result is converted to T_map_imu.
+    LOG_WARN("bbs3d success! refining lidar pose");
+    result = rough_mat;
+    return refine_bbs3d(scan, result);
 }
 
-bool Relocalization::run_scan_context(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score)
+bool Relocalization::run_scan_context(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result)
 {
-    Timer timer;
     PointCloudType::Ptr scanDS(new PointCloudType());
     pcl::PointCloud<SCPointType>::Ptr sc_input(new pcl::PointCloud<SCPointType>());
     voxel_filter.setLeafSize(0.5, 0.5, 0.5);
@@ -196,129 +228,89 @@ bool Relocalization::run_scan_context(PointCloudType::Ptr scan, Eigen::Matrix4d 
         sc_input->push_back(tmp);
     }
     auto sc_res = sc_manager->relocalize(*sc_input);
-    if (sc_res.first != -1 && sc_res.first < trajectory_poses->size())
+    if (sc_res.first < 0 || static_cast<size_t>(sc_res.first) >= trajectory_poses->size())
     {
-        const auto &pose_ref = trajectory_poses->points[sc_res.first];
-        // lidar pose -> imu pose
-        rough_mat = EigenMath::CreateAffineMatrix(V3D(pose_ref.x, pose_ref.y, pose_ref.z), V3D(pose_ref.roll, pose_ref.pitch, pose_ref.yaw + sc_res.second));
-        rough_mat *= lidar_ext.inverse();
-        EigenMath::DecomposeAffineMatrix(rough_mat, rough_pose.x, rough_pose.y, rough_pose.z, rough_pose.roll, rough_pose.pitch, rough_pose.yaw);
-        LOG_WARN("scan context success! res index = %d, pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf)!", sc_res.first,
-                 rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw));
-
-        bool bnb_success = true;
-        auto bnb_opt_tmp = bnb_option;
-        bnb_opt_tmp.min_score = 0.1;
-        bnb_opt_tmp.linear_xy_window_size = 2;
-        bnb_opt_tmp.linear_z_window_size = 0.5;
-        bnb_opt_tmp.min_xy_resolution = 0.2;
-        bnb_opt_tmp.min_z_resolution = 0.1;
-        bnb_opt_tmp.angular_search_window = DEG2RAD(6);
-        bnb_opt_tmp.min_angular_resolution = DEG2RAD(1);
-        if (!bnb3d->MatchWithMatchOptions(rough_pose, rough_pose, scan, bnb_opt_tmp, lidar_ext, score))
-        {
-            bnb_success = false;
-            LOG_ERROR("bnb_failed, when bnb min_score = %.2f!", bnb_opt_tmp.min_score);
-        }
-        if (bnb_success)
-        {
-            LOG_INFO("bnb_success!");
-            LOG_WARN("bnb_pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf), score_cnt = %d, time = %.2lf ms",
-                     rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw),
-                     bnb3d->sort_cnt, timer.elapsedLast());
-        }
-    }
-    else
-    {
-        LOG_ERROR("scan context failed, res index = %d, total descriptors = %lu! Please move the vehicle to another position and try again.", sc_res.first, trajectory_poses->size());
+        LOG_WARN("No Scan Context candidate: index=%d", sc_res.first);
         return false;
     }
-    return true;
+    const auto &p = trajectory_poses->points[sc_res.first];
+    const Eigen::Matrix4d map_from_lidar = EigenMath::CreateAffineMatrix(
+        V3D(p.x, p.y, p.z), V3D(p.roll, p.pitch, p.yaw + sc_res.second));
+    return match_seed("scan_context", scan, map_from_lidar * imu_from_lidar.inverse(),
+                      {2., 2., 6.}, result);
 }
 
-bool Relocalization::run_manually_set(PointCloudType::Ptr scan, Eigen::Matrix4d &rough_mat, const Eigen::Matrix4d &lidar_ext, double &score)
+bool Relocalization::recover_last_pose(FILE *file, const PointCloudType::Ptr &scan, Eigen::Matrix4d &result)
 {
+    // The saved pose is T_map_imu. Never overwrite the filter before validation.
+    if (!file || prior_pose_inited || std::fseek(file, 0, SEEK_SET) != 0)
+        return false;
+    V3D pos;
+    QD quat;
+    int end = 0;
+    const int fields = std::fscanf(file, "last_pose(xyz,rpy):( %lf %lf %lf %lf %lf %lf %lf )end!%n",
+                                   &pos.x(), &pos.y(), &pos.z(), &quat.w(), &quat.x(), &quat.y(), &quat.z(), &end);
+    if (fields != 7 || !end || !pos.allFinite() || !std::isfinite(quat.norm()) || quat.norm() < 1e-8)
+    {
+        LOG_WARN("Invalid last pose record; continuing normal initialization.");
+        return false;
+    }
+    Eigen::Matrix4d seed = Eigen::Matrix4d::Identity();
+    seed.topLeftCorner<3, 3>() = quat.normalized().toRotationMatrix();
+    seed.topRightCorner<3, 1>() = pos;
+    // Restart is a local verification, not a new search for a similar location.
+    return match_seed("last_pose", scan, seed, {0., 0., 0.}, result);
+}
+
+bool Relocalization::run_manually_set(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result)
+{
+    std::lock_guard<std::mutex> lock(manual_mutex);
     if (!prior_pose_inited)
     {
         LOG_WARN("wait for the boot position to be manually set!");
         return false;
     }
+    if (!have_imu_tilt)
+    {
+        LOG_WARN("Waiting for IMU gravity alignment before manual localization.");
+        return false;
+    }
 
-    Timer timer;
-    bool bnb_success = true;
-    if (!bnb3d->MatchWithMatchOptions(manual_pose, rough_pose, scan, bnb_option, lidar_ext, score))
-    {
-        auto bnb_opt_tmp = bnb_option;
-        bnb_opt_tmp.min_score = 0.1;
-        LOG_ERROR("bnb_failed, when bnb min_score = %.2f! min_score set to %.2f and try again.", bnb_option.min_score, bnb_opt_tmp.min_score);
-        if (!bnb3d->MatchWithMatchOptions(manual_pose, rough_pose, scan, bnb_opt_tmp, lidar_ext, score))
-        {
-            bnb_success = false;
-            rough_pose = manual_pose;
-            LOG_ERROR("bnb_failed, when bnb min_score = %.2f!", bnb_opt_tmp.min_score);
-        }
-    }
-    if (bnb_success)
-    {
-        LOG_INFO("bnb_success!");
-        LOG_WARN("bnb_pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf), score_cnt = %d, time = %.2lf ms",
-                 rough_pose.x, rough_pose.y, rough_pose.z, RAD2DEG(rough_pose.roll), RAD2DEG(rough_pose.pitch), RAD2DEG(rough_pose.yaw),
-                 bnb3d->sort_cnt, timer.elapsedLast());
-    }
+    // R_I_L maps LiDAR vectors into the IMU frame. Gravity fixes the LiDAR
+    // roll/pitch, but its heading must come from the RViz arrow.
+    const M3D level_from_imu = EigenMath::RPY2RotationMatrix(V3D(imu_tilt.x(), imu_tilt.y(), 0.));
+    const M3D level_from_lidar = level_from_imu * imu_from_lidar.topLeftCorner<3, 3>();
+    const V3D lidar_rpy = EigenMath::RotationMatrix2RPY(level_from_lidar);
+    // Rotate about map Z to replace only LiDAR yaw. NDT expects T_map_imu
+    // and applies T_imu_lidar to the scan, including its translation, once.
+    Eigen::Matrix4d seed = Eigen::Matrix4d::Identity();
+    seed.topLeftCorner<3, 3>() = Eigen::AngleAxisd(manual_yaw - lidar_rpy.z(), V3D::UnitZ()) * level_from_imu;
+    seed.topRightCorner<3, 1>() = manual_position;
+    LOG_INFO("Manual LiDAR seed RPY (deg) = (%.6f,%.6f,%.6f)",
+             RAD2DEG(lidar_rpy.x()), RAD2DEG(lidar_rpy.y()), RAD2DEG(manual_yaw));
+    if (!match_seed("manual", scan, seed, manual_options, result))
+        return false;
+    prior_pose_inited = false;
     return true;
 }
 
 bool Relocalization::run(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result, const double &lidar_beg_time)
 {
-    Eigen::Matrix4d lidar_ext = lidar_extrinsic.toMatrix4d();
-    bool success_flag = true;
-    double score = 0;
-
-    if (run_gnss_relocalization(scan, result, lidar_beg_time, lidar_ext, score) && fine_tune_pose(scan, result, lidar_ext, 0))
-    {
-        LOG_WARN("relocalization successfully!!!!!!");
-        return true;
-    }
-
-    if (algorithm_type.compare("bbs3d") == 0)
-    {
-        if (!run_bbs3d(scan, result, lidar_ext, score) || !fine_tune_pose(scan, result, lidar_ext, score))
-        {
-#ifdef DEDUB_MODE
-            result = EigenMath::CreateAffineMatrix(V3D(rough_pose.x, rough_pose.y, rough_pose.z), V3D(rough_pose.roll, rough_pose.pitch, rough_pose.yaw));
-#endif
-            success_flag = false;
-        }
-    }
-    if (algorithm_type.compare("scan_context") == 0)
-    {
-        if (!run_scan_context(scan, result, lidar_ext, score) || !fine_tune_pose(scan, result, lidar_ext, score))
-        {
-#ifdef DEDUB_MODE
-            result = EigenMath::CreateAffineMatrix(V3D(rough_pose.x, rough_pose.y, rough_pose.z), V3D(rough_pose.roll, rough_pose.pitch, rough_pose.yaw));
-#endif
-            success_flag = false;
-        }
-    }
-    if (algorithm_type.compare("manually_set") == 0 || !success_flag)
-    {
-        success_flag = true;
-        if (!run_manually_set(scan, result, lidar_ext, score) || !fine_tune_pose(scan, result, lidar_ext, score))
-        {
-#ifdef DEDUB_MODE
-            result = EigenMath::CreateAffineMatrix(V3D(manual_pose.x, manual_pose.y, manual_pose.z), V3D(manual_pose.roll, manual_pose.pitch, manual_pose.yaw));
-#endif
-            success_flag = false;
-        }
-    }
-
-    if (!success_flag)
+    if (!scan || scan->empty()) return false;
+    const bool manual_request = algorithm_type == "manually_set" && prior_pose_inited;
+    bool success = !manual_request && run_gnss_relocalization(scan, result, lidar_beg_time);
+    if (!success && algorithm_type == "bbs3d")
+        success = run_bbs3d(scan, result);
+    if (!success && algorithm_type == "scan_context")
+        success = run_scan_context(scan, result);
+    if (!success)
+        success = run_manually_set(scan, result);
+    if (!success)
     {
         LOG_ERROR("relocalization failed!");
         return false;
     }
-
-    LOG_WARN("relocalization successfully!!!!!!");
+    LOG_WARN("relocalization successfully!");
     return true;
 }
 
@@ -330,7 +322,7 @@ bool Relocalization::load_keyframe_descriptor(const std::string &path)
     int scd_file_count = 0, num_digits = 0;
     scd_file_count = FileOperation::getFilesNumByExtension(path, ".scd");
 
-    if (scd_file_count != trajectory_poses->size())
+    if (scd_file_count <= 0 || static_cast<size_t>(scd_file_count) != trajectory_poses->size())
         return false;
 
     num_digits = FileOperation::getOneFilenameByExtension(path, ".scd").length() - std::string(".scd").length();
@@ -341,7 +333,23 @@ bool Relocalization::load_keyframe_descriptor(const std::string &path)
 
 bool Relocalization::load_prior_map(const PointCloudType::Ptr &global_map)
 {
-    bnb3d = std::make_shared<BranchAndBoundMatcher3D>(global_map, bnb_option);
+    try
+    {
+        manual_options.validate();
+        if (!std::isfinite(manual_initial_z))
+            throw std::invalid_argument("Invalid manual initial height");
+        matcher = std::make_unique<NdtMatcher>(*global_map, ndt_min_confidence);
+    }
+    catch (const std::invalid_argument &e)
+    {
+        LOG_ERROR("Invalid localization parameters: %s", e.what());
+        return false;
+    }
+    LOG_INFO("NDT manual: X +/-%.2f m, Y +/-%.2f m, yaw +/-%.2f deg, Z=%.2f m, shared confidence > %.2f",
+             manual_options.search_x, manual_options.search_y, manual_options.search_yaw_deg,
+             manual_initial_z, ndt_min_confidence);
+    if (algorithm_type != "bbs3d") return true;
+
     ndt.setInputTarget(global_map);
     ndt.setMaximumIterations(150);
     ndt.setTransformationEpsilon(teps);
@@ -359,18 +367,9 @@ bool Relocalization::load_prior_map(const PointCloudType::Ptr &global_map)
     return true;
 }
 
-bool Relocalization::fine_tune_pose(PointCloudType::Ptr scan, Eigen::Matrix4d &result, const Eigen::Matrix4d &lidar_ext, const double &score)
+bool Relocalization::refine_bbs3d(const PointCloudType::Ptr &scan, Eigen::Matrix4d &result)
 {
     Timer timer;
-    result = EigenMath::CreateAffineMatrix(V3D(rough_pose.x, rough_pose.y, rough_pose.z), V3D(rough_pose.roll, rough_pose.pitch, rough_pose.yaw));
-    if (score >= bnb_option.enough_score)
-    {
-        LOG_WARN("bnb score greater than %.2f, enough!", bnb_option.enough_score);
-        return true;
-    }
-
-    result *= lidar_ext; // imu pose -> lidar pose
-
     PointCloudType::Ptr filter(new PointCloudType());
     for (auto &point : scan->points)
         if (pointDistanceSquare(point) < filter_range * filter_range)
@@ -404,7 +403,7 @@ bool Relocalization::fine_tune_pose(PointCloudType::Ptr scan, Eigen::Matrix4d &r
     }
 
     result = ndt.getFinalTransformation().cast<double>();
-    result *= lidar_ext.inverse();
+    result *= imu_from_lidar.inverse();
 
     Eigen::Vector3d pos, euler;
     EigenMath::DecomposeAffineMatrix(result, pos, euler);
@@ -436,7 +435,7 @@ bool Relocalization::fine_tune_pose(PointCloudType::Ptr scan, Eigen::Matrix4d &r
         }
 
         result = gicp.getFinalTransformation().cast<double>();
-        result *= lidar_ext.inverse();
+        result *= imu_from_lidar.inverse();
 
         EigenMath::DecomposeAffineMatrix(result, pos, euler);
         LOG_WARN("gicp pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf), gicp_time = %.2lf ms",
@@ -445,79 +444,15 @@ bool Relocalization::fine_tune_pose(PointCloudType::Ptr scan, Eigen::Matrix4d &r
     return true;
 }
 
-void Relocalization::set_init_pose(const Pose &_manual_pose)
+void Relocalization::set_init_pose(const V3D &position, double lidar_yaw)
 {
-    manual_pose = _manual_pose; // imu_pose
-    manual_pose.roll -= lidar_extrinsic.roll;
-    manual_pose.pitch -= lidar_extrinsic.pitch;
-    manual_pose.yaw -= lidar_extrinsic.yaw;
-
-    {
-        std::vector<int> indices;
-        std::vector<float> distances;
-        pcl::KdTreeFLANN<PointXYZIRPYT> kdtree;
-        PointXYZIRPYT manual_pos;
-        manual_pos.x = manual_pose.x;
-        manual_pos.y = manual_pose.y;
-        manual_pos.z = manual_pose.z;
-        kdtree.setInputCloud(trajectory_poses);
-        kdtree.radiusSearch(manual_pos, 20, indices, distances, 1);
-
-        if (indices.size() == 1)
-        {
-            auto pose_ref = trajectory_poses->points[indices.back()];
-            Eigen::Matrix4d rough_mat = EigenMath::CreateAffineMatrix(V3D(pose_ref.x, pose_ref.y, pose_ref.z), V3D(pose_ref.roll, pose_ref.pitch, pose_ref.yaw));
-            Eigen::Matrix4d lidar_ext = lidar_extrinsic.toMatrix4d();
-            rough_mat *= lidar_ext.inverse();
-            double tmp;
-            EigenMath::DecomposeAffineMatrix(rough_mat, tmp, tmp, manual_pose.z, tmp, tmp, tmp);
-            bnb_option.linear_z_window_size = 1;
-        }
-        else
-        {
-            bnb_option.linear_z_window_size = 6;
-            LOG_ERROR("manual position no elevation found!");
-        }
-    }
-
-    LOG_WARN("*******************************************");
-    LOG_WARN("set_init_pose = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf)", manual_pose.x, manual_pose.y, manual_pose.z,
-             RAD2DEG(manual_pose.roll), RAD2DEG(manual_pose.pitch), RAD2DEG(manual_pose.yaw));
-    LOG_WARN("*******************************************");
+    std::lock_guard<std::mutex> lock(manual_mutex);
+    manual_position = position;
+    if (manual_position.z() == 0.0) manual_position.z() = manual_initial_z;
+    manual_yaw = lidar_yaw;
+    LOG_WARN("set_init_pose = (%.2lf,%.2lf,%.2lf), LiDAR yaw = %.2lf deg", manual_position.x(),
+             manual_position.y(), manual_position.z(), RAD2DEG(manual_yaw));
     prior_pose_inited = true;
-}
-
-void Relocalization::set_bnb3d_param(const BnbOptions &match_option, const Pose &lidar_pose)
-{
-    bnb_option = match_option;
-    LOG_WARN("*********** BnB Localizer Param ***********");
-    LOG_WARN("linear_xy_window_size: %lf m", bnb_option.linear_xy_window_size);
-    LOG_WARN("linear_z_window_size: %lf m", bnb_option.linear_z_window_size);
-    LOG_WARN("angular_search_window: %lf degree", bnb_option.angular_search_window);
-    std::stringstream resolutions;
-    for (const auto &resolution : bnb_option.pc_resolutions)
-    {
-        resolutions << resolution << " ";
-    }
-    LOG_WARN("pc_resolutions: [ %s]", resolutions.str().c_str());
-    LOG_WARN("bnb_depth: %d", bnb_option.bnb_depth);
-    LOG_WARN("min_score: %lf", bnb_option.min_score);
-    LOG_WARN("enough_score: %lf", bnb_option.enough_score);
-    LOG_WARN("min_xy_resolution: %lf", bnb_option.min_xy_resolution);
-    LOG_WARN("min_z_resolution: %lf", bnb_option.min_z_resolution);
-    LOG_WARN("min_angular_resolution: %lf", bnb_option.min_angular_resolution);
-    LOG_WARN("filter_size_scan: %lf", bnb_option.filter_size_scan);
-    LOG_WARN("debug_mode: %d", bnb_option.debug_mode);
-    LOG_WARN("*******************************************");
-
-    bnb_option.angular_search_window = DEG2RAD(bnb_option.angular_search_window);
-    bnb_option.min_angular_resolution = DEG2RAD(bnb_option.min_angular_resolution);
-
-    lidar_extrinsic = lidar_pose;
-    LOG_WARN("*******************************************");
-    LOG_WARN("lidar_ext = (%.2lf,%.2lf,%.2lf,%.2lf,%.2lf,%.2lf)", lidar_extrinsic.x, lidar_extrinsic.y, lidar_extrinsic.z,
-             lidar_extrinsic.roll, lidar_extrinsic.pitch, lidar_extrinsic.yaw);
-    LOG_WARN("*******************************************");
 }
 
 void Relocalization::set_ndt_param(const double &_step_size, const double &_resolution)
@@ -557,41 +492,4 @@ void Relocalization::add_keyframe_descriptor(const PointCloudType::Ptr thiskeyfr
 
     if (path.compare("") != 0)
         sc_manager->saveCurrentSCD(path);
-}
-
-void Relocalization::get_pose_score(const Eigen::Matrix4d &imu_pose, const PointCloudType::Ptr &scan, double &bnb_score, double &ndt_score)
-{
-    PointCloudType::Ptr trans_pc(new PointCloudType(scan->points.size(), 1));
-    const Eigen::Matrix4d &lidar_pose = imu_pose * lidar_extrinsic.toMatrix4d();
-    pcl::transformPointCloud(*scan, *trans_pc, lidar_pose);
-    bnb_score = bnb3d->calculateOccupancyScore(0, trans_pc);
-
-    // getFitnessScore
-    ndt.setInputSource(trans_pc);
-    if (!ndt.initCompute())
-        return;
-
-    std::vector<int> nn_indices(1);
-    std::vector<float> nn_dists(1);
-
-    // For each point in the source dataset
-    int nr = 0;
-    for (std::size_t i = 0; i < trans_pc->points.size(); ++i)
-    {
-        // Find its nearest neighbor in the target
-        ndt.getSearchMethodTarget()->nearestKSearch(trans_pc->points[i], 1, nn_indices, nn_dists);
-
-        // Deal with occlusions (incomplete targets)
-        if (nn_dists[0] <= std::numeric_limits<double>::max())
-        {
-            // Add to the fitness score
-            ndt_score += nn_dists[0];
-            nr++;
-        }
-    }
-
-    if (nr > 0)
-        ndt_score = ndt_score / nr;
-    else
-        ndt_score = std::numeric_limits<double>::max();
 }
