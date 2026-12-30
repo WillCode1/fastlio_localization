@@ -157,7 +157,7 @@ inline void load_parameters(rclcpp::Node::SharedPtr &node, System &slam, int &li
         double gicp_downsample, filter_range, search_radius, teps, feps, fitness_score;
         node->declare_parameter("gicp_use_gicp", true);
         node->declare_parameter("gicp_filter_range", 80.);
-        node->declare_parameter("gicp_downsample", 0.2);
+        node->declare_parameter("gicp_gicp_downsample", 0.2);
         node->declare_parameter("gicp_search_radius", 0.5);
         node->declare_parameter("gicp_teps", 1e-3);
         node->declare_parameter("gicp_feps", 1e-3);
